@@ -1,0 +1,48 @@
+import pandas as pd
+import numpy as np
+from scipy.stats import f_oneway
+from statsmodels.stats.multicomp import pairwise_tukeyhsd
+import warnings
+warnings.filterwarnings("ignore")
+
+# ===================== 1. 读取你的48特征完整数据 =====================
+file_path = r"C:\Users\86193\Desktop\论语计量数据\论语篇章60样本\60样本48特征-数据.xlsx"
+df = pd.read_excel(file_path)
+
+# 自动分组：1-20 Legge, 21-40 Waley, 41-60 Lau
+def get_translator(sid):
+    if 1 <= sid <= 20:
+        return "Legge"
+    elif 21 <= sid <= 40:
+        return "Waley"
+    else:
+        return "Lau"
+
+df["译者"] = df["样本序号"].apply(get_translator)
+
+# ===================== 2. 自动获取所有特征列（排除样本序号） =====================
+exclude_cols = ["样本序号", "译者"]
+features = [col for col in df.columns if col not in exclude_cols]
+
+# ===================== 3. 批量 ANOVA + Tukey 事后检验 =====================
+print("=" * 80)
+print("批量单因素方差分析 + Tukey HSD 事后检验（48个特征全）")
+print("=" * 80)
+
+for feat in features:
+    print(f"\n\n【特征】：{feat}")
+    print("-" * 50)
+
+    # 1. 取出三组数据
+    group_Legge = df[df["译者"] == "Legge"][feat]
+    group_Waley = df[df["译者"] == "Waley"][feat]
+    group_Lau   = df[df["译者"] == "Lau"][feat]
+
+    # 2. 单因素方差分析
+    f_stat, p_val = f_oneway(group_Legge, group_Waley, group_Lau)
+    sig = "***" if p_val < 0.001 else "**" if p_val < 0.01 else "*" if p_val < 0.05 else "ns"
+    print(f"ANOVA：F = {f_stat:.4f} | p = {p_val:.6f} | {sig}")
+
+    # 3. Tukey HSD 事后多重比较
+    tukey = pairwise_tukeyhsd(endog=df[feat], groups=df["译者"], alpha=0.05)
+    print(tukey)

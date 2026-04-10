@@ -1,0 +1,181 @@
+import networkx as nx
+import os
+import pandas as pd
+import re
+from collections import defaultdict
+
+# -------------------------- 核心配置--------------------------
+# 三个译本的网络数据文件夹路径
+FOLDER_PATHS = {
+    "Legge": r"C:\Users\86193\Desktop\Legge网络",
+    "Waley": r"C:\Users\86193\Desktop\Waley网络",
+    "Lau": r"C:\Users\86193\Desktop\Lau网络"
+}
+# 网络指标汇总文件输出路径
+OUTPUT_CSV_PATH = r"C:\Users\86193\Desktop\句法数据汇总\网络指标汇总_60样本.csv"
+# 数据分隔符（你的文件是制表符\t分隔，保持和原代码一致）
+DATA_SEP = "\t"
+
+
+# -------------------------- 核心函数：计算单个文件的网络指标 --------------------------
+def calculate_network_metrics(file_path):
+    """
+    计算单个txt文件的句法网络指标：
+    返回：包含节点数、边数、平均度、平均聚集系数、平均路径长度的字典
+    """
+    # 初始化结果（默认值，避免报错）
+    result = {
+        "节点数": 0,
+        "边数": 0,
+        "平均度": 0.0,
+        "平均聚集系数": 0.0,
+        "平均路径长度": 0.0
+    }
+
+    try:
+        # 步骤1：解析数据，提取节点和边
+        nodes = set()
+        edges = []
+        with open(file_path, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                # 分割词对（兼容制表符/空格分隔，增强鲁棒性）
+                parts = line.split(DATA_SEP) if DATA_SEP in line else line.split()
+                if len(parts) != 2:  # 跳过格式错误的行
+                    continue
+                word1, word2 = parts[0].strip(), parts[1].strip()
+                nodes.add(word1)
+                nodes.add(word2)
+                edges.append((word1, word2))
+
+        if len(nodes) == 0:  # 空文件直接返回默认值
+            return result
+
+        # 步骤2：构建无向图，处理自环边
+        G = nx.Graph()
+        G.add_nodes_from(nodes)
+        G.add_edges_from(edges)
+        G.remove_edges_from(nx.selfloop_edges(G))  # 删除自环边
+
+        # 步骤3：提取最大连通分量（处理孤立节点）
+        if nx.is_connected(G):
+            G_clean = G
+        else:
+            largest_cc = max(nx.connected_components(G), key=len)
+            G_clean = G.subgraph(largest_cc)
+
+        # 步骤4：计算基础参数（避免除以0）
+        node_num = G_clean.number_of_nodes()
+        edge_num = G_clean.number_of_edges()
+        if node_num == 0:
+            return result
+        avg_degree = 2 * edge_num / node_num if node_num > 0 else 0.0
+
+        # 步骤5：计算核心指标（处理特殊情况：节点数<2时无法计算路径长度）
+        avg_clustering = nx.average_clustering(G_clean) if node_num >= 2 else 0.0
+        avg_path_length = nx.average_shortest_path_length(G_clean) if node_num >= 2 else 0.0
+
+        # 更新结果
+        result = {
+            "节点数": node_num,
+            "边数": edge_num,
+            "平均度": round(avg_degree, 4),
+            "平均聚集系数": round(avg_clustering, 4),
+            "平均路径长度": round(avg_path_length, 4)
+        }
+
+    except Exception as e:
+        print(f"⚠️  文件{os.path.basename(file_path)}计算失败：{e}，指标按0计算")
+
+    return result
+
+
+# -------------------------- 辅助函数：排序与treebank提取 --------------------------
+def extract_treebank_from_filename(filename):
+    """从文件名提取treebank名称（如Legge1.1.txt → Legge1.1）"""
+    # 去掉文件后缀（兼容.txt/.TXT/.txt.bak等）
+    treebank = os.path.splitext(filename)[0]
+    # 处理特殊情况：文件名是数字（如2.txt → Legge2，需结合译者补充）
+    if treebank.isdigit():
+        return treebank
+    return treebank
+
+
+def get_sort_key(treebank_str):
+    """从treebank提取排序数字（如Legge1.1→[1,1]，2→[2]）"""
+    nums = re.findall(r'\d+\.?\d*', treebank_str)
+    return [float(num) for num in nums] if nums else [0.0]
+
+
+# -------------------------- 主流程：批量处理+汇总排序 --------------------------
+if __name__ == "__main__":
+    # 初始化汇总列表
+    all_network_results = []
+    # 样本序号计数器（Legge:1-20, Waley:21-40, Lau:41-60）
+    sample_id = 1
+
+    # 遍历三个译本的文件夹（按Legge→Waley→Lau顺序）
+    for translator, folder_path in FOLDER_PATHS.items():
+        print(f"\n🔍 开始处理{translator}译本，路径：{folder_path}")
+
+        # 1. 获取文件夹内所有txt文件
+        txt_files = [f for f in os.listdir(folder_path) if f.endswith(".txt")]
+        if not txt_files:
+            print(f"⚠️  {translator}文件夹下无txt文件！")
+            continue
+
+        # 2. 提取treebank并按正序排序
+        file_treebank_map = {}  # 文件名→treebank的映射
+        for f in txt_files:
+            treebank = extract_treebank_from_filename(f)
+            # 若treebank是纯数字（如2），补充译者前缀（如Legge2）
+            if treebank.isdigit():
+                treebank = f"{translator}{treebank}"
+            file_treebank_map[f] = treebank
+
+        # 按treebank排序文件
+        sorted_files = sorted(txt_files, key=lambda x: get_sort_key(file_treebank_map[x]))
+
+        # 3. 遍历每个文件计算网络指标
+        for file_name in sorted_files:
+            file_path = os.path.join(folder_path, file_name)
+            treebank = file_treebank_map[file_name]
+
+            # 计算当前文件的网络指标
+            network_metrics = calculate_network_metrics(file_path)
+
+            # 整理单条数据
+            single_data = {
+                "样本序号": sample_id,
+                "译者": translator,
+                "treebank": treebank,
+                **network_metrics  # 合并网络指标
+            }
+            all_network_results.append(single_data)
+
+            # 打印进度
+            print(
+                f"✅ 处理完成：{treebank} | 样本序号：{sample_id} | 聚集系数：{network_metrics['平均聚集系数']} | 路径长度：{network_metrics['平均路径长度']}")
+            # 样本序号自增
+            sample_id += 1
+
+    # 4. 转换为DataFrame并按样本序号最终排序
+    network_df = pd.DataFrame(all_network_results)
+    network_df = network_df.sort_values(by="样本序号").reset_index(drop=True)
+
+    # 5. 保存网络指标汇总文件
+    network_df.to_csv(OUTPUT_CSV_PATH, index=False, encoding="utf-8-sig")
+
+    # 6. 打印最终汇总信息
+    print("\n" + "=" * 80)
+    print("📊 60个样本网络指标计算汇总完成！")
+    print(f"📁 汇总文件保存路径：{OUTPUT_CSV_PATH}")
+    print(f"📝 统计结果：共处理{len(network_df)}个样本")
+    print(f"🔢 包含列：样本序号、译者、treebank、节点数、边数、平均度、平均聚集系数、平均路径长度")
+    print("=" * 80)
+
+    # 可选：打印前5行预览
+    print("\n📌 数据预览（前5行）：")
+    print(network_df[["样本序号", "译者", "treebank", "平均聚集系数", "平均路径长度"]].head())

@@ -1,0 +1,111 @@
+import pandas as pd
+import numpy as np
+import warnings
+warnings.filterwarnings('ignore')
+import os
+
+from sklearn.preprocessing import RobustScaler
+from sklearn.feature_selection import mutual_info_classif
+from sklearn.naive_bayes import GaussianNB
+from sklearn.model_selection import StratifiedKFold, cross_val_score, cross_val_predict
+from sklearn.metrics import classification_report, confusion_matrix, roc_auc_score
+
+# ======================== 1. 路径配置 ========================
+data_path = r"C:\Users\86193\Desktop\论语计量数据\论语篇章60样本\60样本48特征-数据.xlsx"
+save_dir = r"C:\Users\86193\Desktop\朴素贝叶斯"
+os.makedirs(save_dir, exist_ok=True)
+
+# ======================== 2. ✅ 你现在数据的真实48个特征（完全按你给的列表） ========================
+feature_cols = [
+    'mdd','mhd','msl','mphf','ld','ttr','sttr','mwl',
+    '1-letter words','2-letter words','3-letter words','4-letter words',
+    '5-letter words','6-letter words','7-letter words','8-letter words',
+    '9-letter words','10-letter words',
+    'nsubj','prep','pobj','det','aux','dobj','ccomp','conj','cc','poss','amod',
+    'advmod','neg','advcl','acomp','mark','auxpass','nsubjpass','xcomp','pcomp','relcl','attr',
+    'noun','pron','verb','adj','adv',
+    'k','C','d'
+]
+
+# ======================== 3. 读取数据 ========================
+df = pd.read_excel(data_path)
+
+# 60样本标签规则
+def get_label(sample_id):
+    if 1 <= sample_id <= 20:
+        return 0
+    elif 21 <= sample_id <= 40:
+        return 1
+    else:
+        return 2
+
+df['标签'] = df['样本序号'].apply(get_label)
+X = df[feature_cols].values
+y = df['标签'].values
+label_names = ['Legge', 'Arthur Waley', 'D.C.Lau']
+
+# 预处理
+X = np.nan_to_num(X, nan=np.nanmedian(X, axis=0))
+scaler = RobustScaler()
+X_scaled = scaler.fit_transform(X)
+
+# ======================== ✅ 这里一定输出 48 个特征 ========================
+print(f"✅ 实际使用特征数量：{len(feature_cols)} 个（完全匹配你当前的真实数据）")
+print(f"✅ 样本总数：{len(df)} | Legge={sum(y==0)} | Waley={sum(y==1)} | Lau={sum(y==2)}")
+
+# ======================== 4. 信息增益特征选择 ========================
+ig_scores = mutual_info_classif(X_scaled, y, discrete_features=False, random_state=42)
+feature_ig = pd.DataFrame({
+    '特征名': feature_cols,
+    '信息增益值': ig_scores
+}).sort_values('信息增益值', ascending=False).reset_index(drop=True)
+
+print("\n" + "="*70)
+print("信息增益(IG) TOP15 特征")
+print("="*70)
+print(feature_ig.head(15).to_string(index=False))
+
+# 选择TOP13特征
+top_n = 13
+selected_features = feature_ig.head(top_n)['特征名'].tolist()
+selected_idx = [feature_cols.index(f) for f in selected_features]
+X_selected = X_scaled[:, selected_idx]
+
+print(f"\n✅ 最终选择 TOP{top_n} 特征：{selected_features}")
+
+# ======================== 5. 朴素贝叶斯模型 ========================
+nb_model = GaussianNB()
+strat_kfold = StratifiedKFold(n_splits=10, shuffle=True, random_state=42)
+
+cv_accuracy = cross_val_score(nb_model, X_selected, y, cv=strat_kfold, scoring='accuracy')
+y_pred = cross_val_predict(nb_model, X_selected, y, cv=strat_kfold)
+nb_model.fit(X_selected, y)
+y_prob = nb_model.predict_proba(X_selected)
+auc_score = roc_auc_score(y, y_prob, multi_class='ovr')
+
+# ======================== 6. 输出结果 ========================
+print("\n" + "="*70)
+print("📊 朴素贝叶斯 60样本 真实48特征 结果")
+print("="*70)
+print(f"平均准确率：{cv_accuracy.mean():.4f} (±{cv_accuracy.std():.4f})")
+print(f"AUC：{auc_score:.4f}")
+
+print("\n📋 分类报告：")
+print(classification_report(y, y_pred, target_names=label_names, digits=4))
+
+print("\n📈 混淆矩阵：")
+conf_mat = confusion_matrix(y, y_pred)
+conf_df = pd.DataFrame(conf_mat, index=[f'真实-{i}' for i in label_names], columns=[f'预测-{i}' for i in label_names])
+print(conf_df.to_string())
+
+# ======================== 7. 保存结果 ========================
+save_path = os.path.join(save_dir, "朴素贝叶斯_60样本_真实48特征_最终结果.xlsx")
+
+with pd.ExcelWriter(save_path, engine='openpyxl') as writer:
+    feature_ig.head(top_n).to_excel(writer, sheet_name='TOP13特征', index=False)
+    pd.DataFrame({'平均准确率':[cv_accuracy.mean()], '标准差':[cv_accuracy.std()], 'AUC':[auc_score]}).to_excel(writer, sheet_name='模型指标', index=False)
+    pd.DataFrame(classification_report(y, y_pred, target_names=label_names, output_dict=True)).T.to_excel(writer, sheet_name='分类报告')
+    conf_df.to_excel(writer, sheet_name='混淆矩阵')
+
+print(f"\n💾 结果已保存：{save_path}")
+print("✅ 运行完成！")

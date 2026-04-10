@@ -1,0 +1,152 @@
+import os
+import spacy
+import re
+import shutil
+from multiprocessing import Pool, TimeoutError
+from quansyn.depval import analyze
+
+nlp = None
+
+
+def init_spacy():
+    global nlp
+    nlp = spacy.load("en_core_web_sm")
+
+
+def preprocess_text(text):
+    text = re.sub(r'(?<=[.!?])(?=[^\s])', r' ', text)
+    text = re.sub(r',(?=\S)', ', ', text)
+    text = re.sub(r'\s+', ' ', text)
+    return text.strip()
+
+
+def write_conllu(token, token_id, head_id):
+    form = token.text
+    lemma = token.lemma_
+    upos = token.pos_
+    xpos = token.tag_
+    feats = token.morph.to_dict() if token.morph else "_"
+    feats_str = "|".join(f"{k}={v}" for k, v in feats.items()) if feats != "_" else "_"
+    deprel = token.dep_
+    return f"{token_id}\t{form}\t{lemma}\t{upos}\t{xpos}\t{feats_str}\t{head_id}\t{deprel}\t_\t_\n"
+
+
+def process_sentence(sentence_and_id):
+    global nlp
+    sentence_text, sent_id, filename = sentence_and_id
+    doc = nlp(sentence_text)
+    valid_tokens = [token for token in doc if token.pos_ not in ["PUNCT", "SPACE"]]
+    if not valid_tokens:
+        raise ValueError("空句,无有效 token")
+    output = [f"# sent_id = {filename}_{sent_id}\n", f"# text = {sentence_text}\n"]
+    for token_id, token in enumerate(valid_tokens, start=1):
+        head = token.head
+        while head.pos_ in ["PUNCT", "SPACE"] and head != token:
+            head = head.head
+        if token.dep_ == "ROOT":
+            head_id = 0
+        else:
+            head_id = 0 if head not in valid_tokens else valid_tokens.index(head) + 1
+        output.append(write_conllu(token, token_id, head_id))
+    output.append("\n")
+    return "".join(output)
+
+
+def process_txt_file_with_timeout(input_txt_path, output_conllu_path, log_folder, timeout_sec=8, n_workers=4):
+    skipped_log = os.path.join(log_folder, "skipped_sentences.txt")
+    timeout_log = os.path.join(log_folder, "timeout_sentences.txt")
+    filename = os.path.basename(input_txt_path)
+    try:
+        with open(input_txt_path, 'r', encoding='utf-8') as f:
+            raw_text = f.read()
+        cleaned_text = preprocess_text(raw_text)
+        nlp_main = spacy.load("en_core_web_sm")
+        doc = nlp_main(cleaned_text)
+        sentences = [(sent.text.strip(), i) for i, sent in enumerate(doc.sents, 1) if sent.text.strip()]
+
+        with open(output_conllu_path, 'w', encoding='utf-8') as out_f, \
+                open(skipped_log, 'a', encoding='utf-8') as skip_log_f, \
+                open(timeout_log, 'a', encoding='utf-8') as timeout_log_f:
+
+            with Pool(processes=n_workers, initializer=init_spacy) as pool:
+                for sentence_text, sent_id in sentences:
+                    print(f"开始处理句子 {sent_id}: {sentence_text[:50]}...")
+                    if len(sentence_text) > 2000:
+                        print(f"[{filename}] 第 {sent_id} 句过长,跳过")
+                        skip_log_f.write(f"[{filename}] Too long (>2000 chars): Sentence {sent_id}: {sentence_text}\n")
+                        continue
+                    try:
+                        async_result = pool.apply_async(process_sentence, ((sentence_text, sent_id, filename),))
+                        conllu_str = async_result.get(timeout=timeout_sec)
+                        out_f.write(conllu_str)
+                    except TimeoutError:
+                        print(f"[{filename}] 第 {sent_id} 句处理超时,跳过")
+                        timeout_log_f.write(f"[{filename}] Timeout on sentence {sent_id}: {sentence_text}\n")
+                    except Exception as e:
+                        print(f"❌ [{filename}] 第 {sent_id} 句处理出错,跳过。错误: {e}")
+                        skip_log_f.write(f"[{filename}] Error on sentence {sent_id}: {sentence_text}\nException: {e}\n")
+        print(f"{filename} 处理完成,共 {len(sentences)} 句。")
+    except Exception as e:
+        print(f"处理文件 {filename} 出错: {e}")
+
+
+def process_txt_folder(input_folder, conllu_folder, log_folder, timeout_sec=8, n_workers=4):
+    os.makedirs(conllu_folder, exist_ok=True)
+    os.makedirs(log_folder, exist_ok=True)
+    txt_files = [f for f in os.listdir(input_folder) if f.endswith(".txt")]
+    for txt_file in txt_files:
+        input_path = os.path.join(input_folder, txt_file)
+        output_path = os.path.join(conllu_folder, os.path.splitext(txt_file)[0] + ".conllu")
+        process_txt_file_with_timeout(input_path, output_path, log_folder, timeout_sec, n_workers)
+
+
+def safe_run_quansyn(conllu_folder, output_folder, log_folder):
+    skipped_quansyn_log = os.path.join(log_folder, "invalid_conllu_files.txt")
+    os.makedirs(output_folder, exist_ok=True)
+    conllu_files = [f for f in os.listdir(conllu_folder) if f.endswith(".conllu")]
+    valid_conllu_dir = os.path.join(conllu_folder, "_valid_conllu")
+    os.makedirs(valid_conllu_dir, exist_ok=True)
+
+    with open(skipped_quansyn_log, 'w', encoding='utf-8') as log_f:
+        for conllu_file in conllu_files:
+            full_path = os.path.join(conllu_folder, conllu_file)
+            temp_dir = os.path.join(output_folder, "__test__")
+            os.makedirs(temp_dir, exist_ok=True)
+            try:
+                analyze(full_path, temp_dir)
+                shutil.copy(full_path, os.path.join(valid_conllu_dir, conllu_file))
+                shutil.rmtree(temp_dir)
+                print(f"✅ 文件 {conllu_file} 检查通过,加入正式分析列表")
+            except Exception as e:
+                print(f"❌ 文件 {conllu_file} 无法分析,跳过")
+                log_f.write(f"{conllu_file}\tError: {e}\n")
+                shutil.rmtree(temp_dir, ignore_errors=True)
+
+    print("开始对有效 conllu 文件夹运行 quansyn 分析...")
+    try:
+        analyze(valid_conllu_dir, output_folder)
+        print(f"✅ quansyn 分析完成,结果保存在: {output_folder}")
+    except Exception as e:
+        print(f"❌ quansyn 分析阶段出错(有效conllu): {e}")
+
+
+def main():
+    # 已修改为你的指定路径
+    input_txt_folder = r"C:\Users\86193\Desktop\D. C. Lau"
+    conllu_output_folder = os.path.join(input_txt_folder, "conllu")
+    log_folder = os.path.join(input_txt_folder, "logs")
+    quansyn_output_folder = os.path.join(input_txt_folder, "quansyn_results")
+
+    # 处理txt文件生成conllu
+    process_txt_folder(input_txt_folder, conllu_output_folder, log_folder, timeout_sec=8, n_workers=4)
+
+    # 运行quansyn分析
+    try:
+        print("开始检查并运行 quansyn 分析...")
+        safe_run_quansyn(conllu_output_folder, quansyn_output_folder, log_folder)
+    except Exception as e:
+        print(f"运行 quansyn 分析失败: {e}")
+
+
+if __name__ == "__main__":
+    main()
